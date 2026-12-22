@@ -1,0 +1,174 @@
+{
+  "tables": [
+    {
+      "name": "departments",
+      "columns": [
+        {
+          "name": "department_id",
+          "data_type": "INT",
+          "nullable": false,
+          "primary_key": true,
+          "unique": false,
+          "references_table": null,
+          "references_column": null
+        },
+        {
+          "name": "name",
+          "data_type": "VARCHAR(100)",
+          "nullable": false,
+          "primary_key": false,
+          "unique": false,
+          "references_table": null,
+          "references_column": null
+        }
+      ],
+      "unique_constraints": []
+    },
+    {
+      "name": "teachers",
+      "columns": [
+        {
+          "name": "teacher_id",
+          "data_type": "INT",
+          "nullable": false,
+          "primary_key": true,
+          "unique": false,
+          "references_table": null,
+          "references_column": null
+        },
+        {
+          "name": "name",
+          "data_type": "VARCHAR(100)",
+          "nullable": false,
+          "primary_key": false,
+          "unique": false,
+          "references_table": null,
+          "references_column": null
+        },
+        {
+          "name": "department_id",
+          "data_type": "INT",
+          "nullable": false,
+          "primary_key": false,
+          "unique": false,
+          "references_table": "departments",
+          "references_column": "department_id"
+        }
+      ],
+      "unique_constraints": []
+    },
+    {
+      "name": "courses",
+      "columns": [
+        {
+          "name": "course_id",
+          "data_type": "INT",
+          "nullable": false,
+          "primary_key": true,
+          "unique": false,
+          "references_table": null,
+          "references_column": null
+        },
+        {
+          "name": "name",
+          "data_type": "VARCHAR(100)",
+          "nullable": false,
+          "primary_key": false,
+          "unique": false,
+          "references_table": null,
+          "references_column": null
+        },
+        {
+          "name": "department_id",
+          "data_type": "INT",
+          "nullable": false,
+          "primary_key": false,
+          "unique": false,
+          "references_table": "departments",
+          "references_column": "department_id"
+        },
+        {
+          "name": "teacher_id",
+          "data_type": "INT",
+          "nullable": false,
+          "primary_key": false,
+          "unique": false,
+          "references_table": "teachers",
+          "references_column": "teacher_id"
+        }
+      ],
+      "unique_constraints": []
+    },
+    {
+      "name": "students",
+      "columns": [
+        {
+          "name": "student_id",
+          "data_type": "INT",
+          "nullable": false,
+          "primary_key": true,
+          "unique": false,
+          "references_table": null,
+          "references_column": null
+        },
+        {
+          "name": "name",
+          "data_type": "VARCHAR(100)",
+          "nullable": false,
+          "primary_key": false,
+          "unique": false,
+          "references_table": null,
+          "references_column": null
+        },
+        {
+          "name": "email",
+          "data_type": "VARCHAR(255)",
+          "nullable": false,
+          "primary_key": false,
+          "unique": true,
+          "references_table": null,
+          "references_column": null
+        }
+      ],
+      "unique_constraints": []
+    },
+    {
+      "name": "enrollments",
+      "columns": [
+        {
+          "name": "enrollment_id",
+          "data_type": "INT",
+          "nullable": false,
+          "primary_key": true,
+          "unique": false,
+          "references_table": null,
+          "references_column": null
+        },
+        {
+          "name": "student_id",
+          "data_type": "INT",
+          "nullable": false,
+          "primary_key": false,
+          "unique": false,
+          "references_table": "students",
+          "references_column": "student_id"
+        },
+        {
+          "name": "course_id",
+          "data_type": "INT",
+          "nullable": false,
+          "primary_key": false,
+          "unique": false,
+          "references_table": "courses",
+          "references_column": "course_id"
+        }
+      ],
+      "unique_constraints": [
+        [
+          "student_id",
+          "course_id"
+        ]
+      ]
+    }
+  ]
+}
