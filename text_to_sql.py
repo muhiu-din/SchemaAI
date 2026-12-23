@@ -1,5 +1,6 @@
 
 import json
+import sqlite3
 from ollama import chat
 
 from query_executor import execute_query
@@ -95,10 +96,34 @@ def ask_database(question: str, database_name: str):
     # 2. Execute against the same selected database.
     database_path = get_database_path(database_name)
 
-    result = execute_query(
-        sql=generated_sql,
-        database_path=str(database_path)
-    )
+    # Models occasionally produce structurally invalid UNION queries. Check the
+    # generated SELECT against SQLite and give the model one chance to repair it.
+    for attempt in range(2):
+        try:
+            result = execute_query(
+                sql=generated_sql,
+                database_path=str(database_path)
+            )
+            break
+        except (sqlite3.Error, ValueError) as error:
+            if attempt:
+                raise
+            response = chat(
+                model=MODEL_NAME,
+                messages=[{
+                    "role": "user",
+                    "content": (
+                        "Repair this SQLite query using only the supplied schema. "
+                        "Return only one valid read-only SELECT query.\n"
+                        f"Schema: {json.dumps(get_database_schema(database_name))}\n"
+                        f"Query: {generated_sql}\nError: {error}"
+                    )
+                }],
+                options={"temperature": 0}
+            )
+            generated_sql = response.message.content.strip()
+            if generated_sql.startswith("```"):
+                generated_sql = generated_sql.split("\n", 1)[1].rsplit("```", 1)[0].strip()
 
     return {
         "database": database_name,

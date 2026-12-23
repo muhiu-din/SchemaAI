@@ -152,18 +152,14 @@ def send_message(
             detail="The database associated with this session no longer exists."
         )
 
-    except ValueError as error:
-        raise HTTPException(
-            status_code=422,
-            detail=str(error)
-        )
-
-    except Exception:
-        logger.exception("Chat message processing failed.")
+    except Exception as error:
+        # Request shape/length validation is handled by FastAPI before entering
+        # this function. Errors here are from model, SQL, or persistence work.
+        logger.exception("Chat message processing failed for session %s", session_id)
 
         raise HTTPException(
             status_code=500,
-            detail="Failed to process the chat message."
+            detail=f"Failed to process the chat message: {error}"
         )
 
 

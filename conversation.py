@@ -1,11 +1,14 @@
 
 import json
 import re
+import socket
 
 from ollama import chat
+from ollama._types import RequestError, ResponseError
 
 from text_to_sql import ask_database
-from backend.services.database_service import get_database_schema
+from backend.services.database_service import get_database_schema, get_database_path
+from query_executor import execute_query, MAX_ROWS
 
 
 MODEL_NAME = "qwen3:4b"
@@ -19,6 +22,56 @@ active_database_name = None
 MAX_HISTORY_MESSAGES = 10
 MAX_CONTEXT_ROWS = 100
 MAX_DISPLAY_ROWS = 20
+
+
+def is_complete_dump_request(question):
+    text = re.sub(r"[^a-z0-9]+", " ", question.lower())
+    whole_database = any(phrase in text for phrase in (
+        "in the database", "from the database", "database contents",
+        "whole database", "entire database", "everything in the database",
+    ))
+    asks_all_values = any(phrase in text for phrase in (
+        "all data", "all values", "all records", "all rows", "every record",
+        "every row", "complete dump", "all the data", "everything you have",
+    ))
+    all_tables = bool(re.search(r"\ball\b.{0,40}\btables?\b|\btables?\b.{0,40}\ball\b", text))
+    return (all_tables and asks_all_values) or (whole_database and asks_all_values)
+
+
+def retrieve_all_tables(database_name):
+    schema = get_database_schema(database_name)
+    database_path = str(get_database_path(database_name))
+    sections = []
+    for table in schema["tables"]:
+        name = table["name"]
+        quoted = '"' + name.replace('"', '""') + '"'
+        columns = table["columns"]
+        pk = sorted((column for column in columns if column["primary_key_position"]),
+                    key=lambda column: column["primary_key_position"])
+        order = ", ".join('"' + column["name"].replace('"', '""') + '"' for column in pk) if pk else "rowid"
+        count_result = execute_query(f"SELECT COUNT(*) AS total_rows FROM {quoted}", database_path=database_path)
+        total = count_result["rows"][0][0]
+        batches = []
+        offset = 0
+        while offset < total:
+            # Each table is queried independently, and every SELECT remains
+            # subject to SQLGlot validation and query_executor's 1000-row cap.
+            result = execute_query(
+                f"SELECT * FROM {quoted} ORDER BY {order} LIMIT {MAX_ROWS} OFFSET {offset}",
+                database_path=database_path,
+            )
+            page_rows = [dict(zip(result["columns"], row)) for row in result["rows"]]
+            batches.append({"batch": len(batches) + 1, "offset": offset,
+                            "retrieved_rows": len(page_rows), "rows": page_rows})
+            if not page_rows:
+                break
+            offset += len(page_rows)
+        retrieved = sum(batch["retrieved_rows"] for batch in batches)
+        section = {"table": name, "columns": [column["name"] for column in columns],
+                   "total_rows": total, "retrieved_rows": retrieved,
+                   "complete": retrieved == total, "batches": batches}
+        sections.append(f"### Table: {name}\n```json\n{json.dumps(section, indent=2, default=str)}\n```")
+    return "Complete database retrieval from " + database_name + ":\n\n" + "\n\n".join(sections)
 
 
 def clean_model_response(content):
@@ -59,121 +112,47 @@ def get_history_context(history):
 
 
 def classify_question(question, database_name, history):
+    allowed = {"database_query", "schema_query", "database_change", "chat"}
+    aliases = {"database": "database_query", "query": "database_query", "data_query": "database_query",
+               "schema": "schema_query", "change": "database_change", "general": "chat", "conversation": "chat"}
+    output_format = {"type": "object", "properties": {
+        "intent": {"type": "string", "enum": sorted(allowed)},
+        "standalone_question": {"type": "string"}},
+        "required": ["intent", "standalone_question"], "additionalProperties": False}
 
-    history_text = get_history_context(history)
+    def fallback():
+        text = question.strip().lower()
+        if re.fullmatch(r"(?:hi|hello|hey|hiya|good morning|good afternoon|good evening)[!. ]*", text):
+            return {"intent": "chat", "standalone_question": question}
+        if re.search(r"\b(create|insert|update|delete|drop|alter|modify|remove)\b", text):
+            return {"intent": "database_change", "standalone_question": question}
+        if re.search(r"\b(primary key|foreign key|schema|column types?|indexes?)\b", text):
+            return {"intent": "schema_query", "standalone_question": question}
+        if re.search(r"\b(how many tables|list tables|table names)\b", text):
+            return {"intent": "schema_query", "standalone_question": question}
+        if re.search(r"\b(show|list|find|count|calculate|compute|average|sum|total|retrieve|fetch|select)\b", text):
+            return {"intent": "database_query", "standalone_question": question}
+        return {"intent": "chat", "standalone_question": question}
 
-    system_prompt = """
-You are the intent router for SchemaAI.
-
-Classify the latest user message into exactly one category:
-
-1. database_query:
-   Questions about retrieving, filtering, counting,
-   or analyzing actual database records.
-
-2. schema_query:
-   Questions about tables, columns, data types,
-   primary keys, foreign keys, indexes, or database structure.
-
-3. database_change:
-   Requests to create, modify, insert, update, delete,
-   drop, backup, or restore database objects or records.
-
-4. chat:
-   Greetings, general conversation, or questions
-   unrelated to retrieving database information.
-
-Use conversation history to understand follow-up questions.
-
-For database_query and schema_query, rewrite the latest
-question into a complete standalone question.
-
-Do not generate SQL.
-Do not answer the user's question.
-
-Return valid JSON in this exact structure:
-
-{
-    "intent": "database_query",
-    "standalone_question": "Show all students."
-}
-
-The intent must be one of:
-database_query, schema_query, database_change, chat.
-"""
-
-    user_prompt = f"""
-Selected database: {database_name}
-
-Previous conversation:
-{history_text}
-
-Latest user message:
-{question}
-"""
-
-    response = chat(
-        model=MODEL_NAME,
-        messages=[
-            {
-                "role": "system",
-                "content": system_prompt
-            },
-            {
-                "role": "user",
-                "content": user_prompt
-            }
-        ],
-        format="json",
-        options={"temperature": 0}
-    )
-
-    content = clean_model_response(
-        response.message.content
-    )
-
+    system_prompt = ("Classify the message. Return only JSON matching the required schema. "
+                     "Use database_query for records/aggregations, schema_query for structure, "
+                     "database_change for mutations, chat otherwise. Rewrite question standalone.")
+    user_prompt = f"Database: {database_name}\nRecent context: {get_history_context(history)}\nMessage: {question}"
     try:
-        result = json.loads(content)
-
-    except json.JSONDecodeError:
-
-        match = re.search(
-            r"\{.*\}",
-            content,
-            re.DOTALL
-        )
-
-        if not match:
-            raise ValueError(
-                "Could not understand the question intent."
-            )
-
-        result = json.loads(match.group())
-
-    allowed_intents = {
-        "database_query",
-        "schema_query",
-        "database_change",
-        "chat"
-    }
-
-    intent = result.get("intent")
-
-    if intent not in allowed_intents:
-        raise ValueError("Invalid intent returned by AI.")
-
-    standalone_question = result.get(
-        "standalone_question",
-        question
-    )
-
-    if not isinstance(standalone_question, str):
-        standalone_question = question
-
-    return {
-        "intent": intent,
-        "standalone_question": standalone_question
-    }
+        response = chat(model=MODEL_NAME, messages=[{"role": "system", "content": system_prompt},
+                      {"role": "user", "content": user_prompt}], format=output_format,
+                      options={"num_predict": 80, "temperature": 0, "repeat_penalty": 1.1})
+        result = json.loads(clean_model_response(response.message.content))
+        raw_intent = result.get("intent")
+        normalized = re.sub(r"[\s-]+", "_", raw_intent.strip().lower()) if isinstance(raw_intent, str) else ""
+        intent = aliases.get(normalized, normalized)
+        standalone = result.get("standalone_question", question)
+        if intent not in allowed or not isinstance(standalone, str):
+            raise ValueError("Intent classifier returned malformed or unsupported JSON.")
+        return {"intent": intent, "standalone_question": standalone}
+    except (ResponseError, RequestError, ConnectionError, TimeoutError, socket.timeout,
+            json.JSONDecodeError, AttributeError, TypeError, ValueError):
+        return fallback()
 
 
 def answer_general_question(question, history):
@@ -421,47 +400,48 @@ def ask_model(question, database_name, history=None):
 
         history = conversation_history
 
-    routing = classify_question(
-        question=question,
-        database_name=database_name,
-        history=history
-    )
-
-    intent = routing["intent"]
-
-    standalone_question = routing["standalone_question"]
-
-    if intent == "database_query":
-
-        answer = answer_database_question(
-            question=standalone_question,
+    if is_complete_dump_request(question):
+        answer = retrieve_all_tables(database_name)
+    else:
+        routing = classify_question(
+            question=question,
             database_name=database_name,
             history=history
         )
+        intent = routing["intent"]
+        standalone_question = routing["standalone_question"]
 
-    elif intent == "schema_query":
+        if intent == "database_query":
 
-        answer = answer_schema_question(
-            question=standalone_question,
-            database_name=database_name
-        )
+            answer = answer_database_question(
+                question=standalone_question,
+                database_name=database_name,
+                history=history
+            )
 
-    elif intent == "database_change":
+        elif intent == "schema_query":
 
-        answer = (
-            "This request requires modifying the database.\n\n"
-            "The conversational SQL pipeline currently "
-            "supports read-only SELECT queries only. "
-            "Database modifications must go through "
-            "SchemaAI's dedicated database management operations."
-        )
+            answer = answer_schema_question(
+                question=standalone_question,
+                database_name=database_name
+            )
 
-    else:
+        elif intent == "database_change":
 
-        answer = answer_general_question(
-            question=question,
-            history=history
-        )
+            answer = (
+                "This request requires modifying the database.\n\n"
+                "The conversational SQL pipeline currently "
+                "supports read-only SELECT queries only. "
+                "Database modifications must go through "
+                "SchemaAI's dedicated database management operations."
+            )
+
+        else:
+
+            answer = answer_general_question(
+                question=question,
+                history=history
+            )
 
     history.append({
         "role": "user",
